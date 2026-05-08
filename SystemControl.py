@@ -127,6 +127,11 @@ class DeviceManager:
             client.subscribe('v1/devices/me/attributes')
             client.subscribe('v1/devices/me/rpc/request/+')
 
+            # Gửi trạng thái FSM ngay khi vừa kết nối xong
+            # Sử dụng self.fsm (đảm bảo fsm đã được truyền vào lúc khởi tạo mgr)
+            initial_payload = {"fsm_state": self.fsm.state}
+            client.publish('v1/devices/me/attributes', json.dumps(initial_payload), qos=1)
+
     def on_message(self, client, userdata, msg):
         try:
             payload = json.loads(msg.payload.decode('utf-8'))
@@ -335,7 +340,8 @@ class SolarPredictor:
             except: pass
 
     def predict(self, temp, hum, rad, hour):
-        if not self.model: return max(0.0, rad * 0.005)
+        if not self.model:
+            return 0.0
         df = pd.DataFrame({ "feat_hour": [hour], "feat_month": [datetime.datetime.now().month], "humidity_pct": [hum], "outdoor_temp_C": [temp], "solar_irradiance_Wm2": [rad] })
         if hasattr(self.model, "feature_names_in_"):
             try: df = df[self.model.feature_names_in_]
@@ -646,6 +652,7 @@ class LazySchedulingAgent:
             # 1. Liên tục đọc thời tiết và Pin mỗi 10s để cảnh giới
             solar_now = self.solar.predict(s["temp"], s["hum"], s["rad"], h)
             soc = self.battery.get_soc_percent()
+            print(f"-> Dự báo PV: {solar_now:.2f} kW | Pin hiện tại: {soc:.1f}%")
 
             # 2. XÁC ĐỊNH TÌNH TRẠNG KHẨN CẤP (Real-time Override)
             # Ngưỡng khẩn cấp: Pin dưới 20% VÀ năng lượng mặt trời < 0.5kW
@@ -786,14 +793,6 @@ class LazySchedulingAgent:
         dev_state.last_state = target_states[:]
         print("-" * 40)
 
-        # new deactivate code
-        try:
-            fsm_payload = {"fsm_state": self.fsm.state}
-            self.mgr.client.publish('v1/devices/me/attributes', json.dumps(fsm_payload), qos=1)
-        except Exception as e:
-            print(f"[LỖI] Không thể đồng bộ trạng thái FSM lên Server: {e}")
-        # new deactivate code (end)
-
         return target_states, h
 
 
@@ -807,7 +806,24 @@ def load_pareto_data(path):
 
 def main():
     print("Khoi dong he thong Smart Home FSM...")
+    if not os.path.exists(PARETO_FILE) or not os.path.exists(MODEL_FILE):
+        print("\n[HỆ THỐNG] Lần đầu khởi động. Đang kiểm tra dữ liệu từ BackgroundWorker...")
 
+        while True:
+            pareto_ready = os.path.exists(PARETO_FILE)
+            model_ready = os.path.exists(MODEL_FILE)
+
+            if pareto_ready and model_ready:
+                print("[HỆ THỐNG] Cả Pareto JSON và Model RF đều đã sẵn sàng!")
+                break # Phá vỡ vòng lặp, đi tiếp xuống dưới
+
+            # Báo cáo file nào còn thiếu
+            missing = []
+            if not pareto_ready: missing.append("Pareto JSON")
+            if not model_ready: missing.append("Model RF")
+
+            print(f"Vui lòng chờ, đang đợi Worker tạo: {', '.join(missing)}...")
+            time.sleep(2) # Ngủ 2 giây rồi nhìn ra ổ cứng check lại
     pareto, num_dev = load_pareto_data(PARETO_FILE)
     if num_dev == 0:
         print("He thong dung hoat dong do thieu du lieu.")
