@@ -1,5 +1,7 @@
+%%writefile SystemControl.py
 import json
 import time
+import psutil # Thêm thư viện này để đo RAM/CPU
 import datetime
 import os
 import joblib
@@ -133,16 +135,28 @@ class DeviceManager:
             client.publish('v1/devices/me/attributes', json.dumps(initial_payload), qos=1)
 
     def on_message(self, client, userdata, msg):
+        # [THÊM VÀO ĐÂY] In ra mọi thứ Python nhận được từ CoreIoT
+        print(f"\n[MQTT NHẬN] Topic: {msg.topic}")
+        print(f"[MQTT DỮ LIỆU]: {msg.payload.decode('utf-8')}")
+
         try:
             payload = json.loads(msg.payload.decode('utf-8'))
             current_anomaly = self.lsa_ref.last_anomaly_state if self.lsa_ref else False
 
             # 1. BẮT LỆNH FSM
             cmd = payload.get('method') or payload.get('mode')
+            old_fsm = self.fsm.state # Nhớ trạng thái hiện tại
+
             if cmd in ['setManual', 'manual']: self.fsm.trigger("user_manual", current_anomaly)
             elif cmd in ['setAuto', 'auto']: self.fsm.trigger("user_auto", current_anomaly)
             elif cmd in ['setReset', 'reset']: self.fsm.trigger("user_reset", current_anomaly)
             elif cmd in ['setDeactivate', 'deactivate']: self.fsm.trigger("user_deactivate", current_anomaly) #new deactivate code
+
+            # Báo cáo trạng thái mới nhất lên CoreIoT để Web thoát cảnh Waiting
+            if self.fsm.state != old_fsm:
+                self.client.publish('v1/devices/me/attributes', json.dumps({"fsm_state": self.fsm.state}), qos=1)
+                print(f"[MQTT BÁO CÁO] Đã đẩy trạng thái mới lên Web: {self.fsm.state}")
+            # ==========================================
 
             # 2. BẮT OBJ
             data_dict = payload.get("shared", payload) # Linh hoạt bắt cả 2 trường hợp
@@ -183,7 +197,9 @@ class DeviceManager:
                         self.lsa_ref.dev_state_ref.actual_state[d] = 1 if float(payload[power_key]) > 1.0 else 0
 
         except Exception as e:
-            pass
+            # [THÊM VÀO ĐÂY] In ra lỗi thay vì 'pass'
+            print(f"[LỖI XỬ LÝ ON_MESSAGE]: {e}")
+            # pass
 
     def send_cmd_to_virtual_hub(self, target_device, power_state):
         power_str = "ON" if power_state == 1 else "OFF"
@@ -193,8 +209,12 @@ class DeviceManager:
             f"{target_device}_power": power_str
         }
         try:
+            start_pub = time.time()
             msg_info = self.client.publish('v1/devices/me/telemetry', json.dumps(payload), qos=1)
             msg_info.wait_for_publish()
+            # thêm code time ở đây
+            pub_time = (time.time() - start_pub) * 1000
+            print(f"-> [MQTT] Thời gian Publish lệnh {power_str} xuống {target_device}: {pub_time:.1f} ms")
         except: pass
 
     def send_environment_telemetry(self, temp, hum, rad):
@@ -498,8 +518,11 @@ class LazySchedulingAgent:
         Không cần API Key. Có fallback (dự phòng) nếu mất mạng.
         """
         # Tọa độ trung tâm TP.HCM
-        LAT = 10.8231
-        LON = 106.6297
+        # LAT = 10.8231
+        # LON = 106.6297
+        # Tọa độ ở neu nũ nết ở nĩ
+        LAT = 36.46
+        LON = 116.87
 
         # Endpoint API lấy thời tiết ngay lúc này (current)
         url = f"https://api.open-meteo.com/v1/forecast?latitude={LAT}&longitude={LON}&current=temperature_2m,relative_humidity_2m,shortwave_radiation&timezone=Asia%2FBangkok"
@@ -555,6 +578,12 @@ class LazySchedulingAgent:
     def step(self, dev_state):
         now = datetime.datetime.now() + datetime.timedelta(hours=7)
         wd, h = now.weekday(), now.hour
+
+        # [CODE THÊM VÀO] Đo tài nguyên hệ thống mỗi khi vào chu kỳ
+        process = psutil.Process(os.getpid())
+        ram_usage = process.memory_info().rss / (1024 * 1024)  # Đổi sang MB
+        cpu_usage = psutil.cpu_percent(interval=None)
+        print(f"\n[HIỆU NĂNG] CPU: {cpu_usage}% | RAM: {ram_usage:.2f} MB")
 
         # 1. Kiểm tra các thông số cost co2 và reset khi sang tháng mới
         if now.month != dev_state.current_month:
@@ -629,14 +658,25 @@ class LazySchedulingAgent:
         if h == 0 and sum(dev_state.completed_runs) > 0:
             dev_state.reset_daily()
 
+        if now.minute == 0 and now.second < 10:
+            print(f"[{now.strftime('%H:%M:%S')}] Né đỉnh tải API đầu giờ. Tạm dừng 5 giây...")
+            time.sleep(5)
+
+        # Thêm biến time
+        start_api = time.time()
         s = self.get_sensors()
+        api_time = (time.time() - start_api) * 1000  # Tính bằng mili-giây (ms)
         self.mgr.send_environment_telemetry(s['temp'], s['hum'], s['rad'])
         target_states = dev_state.last_state[:]
 
         print(f"\n[{now.strftime('%H:%M:%S')}] Tai: {s['power']:.2f}kW | Temp: {s['temp']:.1f}C")
 
         if s['is_anomaly']:
+            old_fsm = self.fsm.state
             self.fsm.trigger("sensor_anomaly", is_anomaly=True)
+            # Gửi DEACTIVATE lên Server để Web đỏ màn hình
+            if self.fsm.state == FSMState.DEACTIVATE and old_fsm != FSMState.DEACTIVATE:
+                self.mgr.client.publish('v1/devices/me/attributes', json.json.dumps({"fsm_state": self.fsm.state}), qos=1)
             # Nếu FSM nhảy sang DEACTIVATE, kiểm tra xem máy nào ĐANG CHẠY thì cắm cờ máy đó
             if self.fsm.state == FSMState.DEACTIVATE:
                 for d in range(dev_state.n):
@@ -650,9 +690,14 @@ class LazySchedulingAgent:
                 self.current_locked_plan = None
 
             # 1. Liên tục đọc thời tiết và Pin mỗi 10s để cảnh giới
+            start_rf = time.time() # thêm để tính time
             solar_now = self.solar.predict(s["temp"], s["hum"], s["rad"], h)
+            rf_time = (time.time() - start_rf) * 1000 # Tính bằng ms
+
             soc = self.battery.get_soc_percent()
             print(f"-> Dự báo PV: {solar_now:.2f} kW | Pin hiện tại: {soc:.1f}%")
+            # [CODE THÊM VÀO] In kết quả thời gian đáp ứng
+            print(f"-> [LATENCY] API Thời tiết: {api_time:.1f} ms | AI Predict: {rf_time:.1f} ms")
 
             # 2. XÁC ĐỊNH TÌNH TRẠNG KHẨN CẤP (Real-time Override)
             # Ngưỡng khẩn cấp: Pin dưới 20% VÀ năng lượng mặt trời < 0.5kW
@@ -683,6 +728,8 @@ class LazySchedulingAgent:
                         print(f"[AUTO-PILOT] Tích Lũy! Pin {soc:.1f}%. Hạn chế tải để sạc Pin.")
                     else:
                         print(f"[AUTO-PILOT] Bình thường. Chọn kịch bản Knee Point cân bằng.")
+
+                start_lsa = time.time() # Bắt đầu bấm giờ thuật toán LSA
 
                 # Xếp hạng 100 kịch bản theo lệnh (User hoặc Auto-Pilot)
                 ranked_plans = self.sort_plans_by_user_prefs(self.pareto, user_toggles)
@@ -736,6 +783,10 @@ class LazySchedulingAgent:
                     self.battery.commit_action(best_net_load, duration_hr)
                     self.current_locked_plan = best_plan
                     self.locked_hour = h
+                    # [CODE THÊM VÀO] Chốt thời gian chạy xong LSA
+                    lsa_time = (time.time() - start_lsa) * 1000
+                    print(f"-> [LATENCY] Thuật toán LSA lọc 100 kịch bản: {lsa_time:.1f} ms")
+                    # ======
                     print(f"-> ĐÃ CHỐT Plan {best_plan['id']} (User: {user_toggles}) | Grid: {min_grid_impact*1000:.1f} Wh | Pin: {self.battery.get_soc_percent():.1f}%")
                     try:
                         display_schedule = {}
@@ -890,6 +941,9 @@ def main():
                 if current_time - fsm.recovery_start_time >= RECOVERY_TIMEOUT_SEC:
                     print("\n[TIMEOUT] Het thoi gian cho. Chuyen ve Auto.")
                     fsm.trigger("timeout_auto", is_anomaly=lsa.last_anomaly_state)
+
+                    # Báo cho Server biết Python đã tự động nhảy về OPTIMIZATION
+                    dev_mgr.client.publish('v1/devices/me/attributes', json.dumps({"fsm_state": fsm.state}), qos=1)
 
             if current_time - last_ai_run >= SCHEDULER_PERIOD_SEC:
                 states, current_hour = lsa.step(dev_state)
