@@ -179,6 +179,10 @@ class DeviceManager:
 
             # 3. BẮT CHỈ SỐ NĂNG LƯỢNG TỪ TASMOTA
             if self.lsa_ref and hasattr(self.lsa_ref, 'dev_state_ref'):
+                # Khởi tạo mảng lưu công suất (kW) cho các thiết bị nếu chưa có
+                if not hasattr(self.lsa_ref.dev_state_ref, 'power_array'):
+                    self.lsa_ref.dev_state_ref.power_array = [0.0] * len(DEVICE_NAMES)
+
                 for d, dev_name in enumerate(DEVICE_NAMES):
                     power_key = f"{dev_name}_ENERGY-Power"
                     total_key = f"{dev_name}_ENERGY-Total"
@@ -192,9 +196,18 @@ class DeviceManager:
                         if hasattr(self, 'hourly_logger'):
                             self.hourly_logger.update_total(d, total_val)
 
-                    # [GIỮ NGUYÊN] Xác định xem thiết bị có thực sự đang chạy không (>1W)
+                    # Xác định xem thiết bị có thực sự đang chạy không (>1W)
+                    # Bắt công suất tức thời (Power - W)
                     if power_key in payload:
-                        self.lsa_ref.dev_state_ref.actual_state[d] = 1 if float(payload[power_key]) > 1.0 else 0
+                        power_W = float(payload[power_key])
+
+                        # 1. Cập nhật trạng thái ON/OFF cho FSM
+                        self.lsa_ref.dev_state_ref.actual_state[d] = 1 if power_W > 1.0 else 0
+
+                        # 2. Cập nhật công suất (kW) vào mảng
+                        self.lsa_ref.dev_state_ref.power_array[d] = power_W / 1000.0
+
+                self.lsa_ref.dev_state_ref.total_current_power = sum(self.lsa_ref.dev_state_ref.power_array)
 
         except Exception as e:
             # [THÊM VÀO ĐÂY] In ra lỗi thay vì 'pass'
@@ -254,7 +267,7 @@ class DeviceManager:
         self.client.publish('v1/devices/me/attributes', payload_json)
 
 class BatteryManager:
-    def __init__(self, capacity=5.0, max_power=2.5, initial_soc=0.5):
+    def __init__(self, capacity=5.0, max_power=2.5, initial_soc=0.3):
         # Thông số phần cứng của Pin
         self.capacity = capacity        # Tổng dung lượng (kWh)
         self.max_power = max_power      # Công suất sạc/xả tối đa (kW)
@@ -326,6 +339,23 @@ class BatteryManager:
 
     def get_soc_percent(self):
         return (self.current_energy / self.capacity) * 100
+
+    def get_available_discharge(self, duration_hours=1.0):
+        """
+        Tính toán lượng điện năng (kWh) TỐI ĐA mà pin có thể cung cấp ra cho Tải
+        trong khoảng thời gian duration_hours, có xét đến hiệu suất Inverter.
+        """
+        # 1. Năng lượng HÓA HỌC thực tế bên trong pin có thể rút ra (đã chừa lại 20%)
+        internal_energy_available = max(0.0, self.current_energy - self.min_energy)
+
+        # 2. Năng lượng ĐIỆN tối đa bơm ra tải (sau khi bị suy hao qua Inverter 95%)
+        max_energy_to_house = internal_energy_available * self.efficiency
+
+        # 3. Giới hạn vật lý công suất xả của Inverter (VD: 2.5kW * 1h = 2.5kWh)
+        max_inverter_output = self.max_power * duration_hours
+
+        # Khả năng cấp điện thật sự sẽ bị giới hạn bởi cái nào nhỏ hơn
+        return min(max_energy_to_house, max_inverter_output)
 
 # =============== 4. DEVICE STATE & PREDICTOR ===============
 class DeviceState:
@@ -514,15 +544,72 @@ class LazySchedulingAgent:
 
     def get_sensors(self):
         """
+        Lấy dữ liệu môi trường: Ưu tiên kịch bản sự cố -> API giả lập (Flask) -> API thật (Open-Meteo).
+        """
+        power = getattr(self.dev_state_ref, 'total_current_power', 1.5)
+        now_hour = (datetime.datetime.utcnow().hour + 7) % 24
+
+        # =================================================================
+        # 1. KIỂM TRA SỰ CỐ: THIẾU HỤT NĂNG LƯỢNG (Kịch bản Bão - Giờ 12)
+        # =================================================================
+        if os.path.exists("trigger_cloudy.txt"):
+            print("\n[CẢNH BÁO MÔI TRƯỜNG] Bức xạ mặt trời bằng 0!")
+            print("[HỆ THỐNG] Nguy cơ thiếu hụt năng lượng. Kích hoạt phân tích hệ thống dự phòng...")
+            if self.battery.get_soc_percent() > 30.0:
+                self.battery.current_energy = self.battery.capacity * 0.25
+
+            self.last_anomaly_state = False
+            return {"temp": 24.0, "hum": 98.0, "rad": 0.0, "power": power, "is_anomaly": False}
+
+        # =================================================================
+        # 2. KIỂM TRA SỰ CỐ: KHẨN CẤP (Deactivate)
+        # =================================================================
+        if os.path.exists("trigger_deactivate.txt"):
+            print("\n[BÁO ĐỘNG ĐỎ] Phát hiện thông số cảm biến vượt ngưỡng an toàn!")
+            print(f"[HỆ THỐNG] Chuẩn bị kích hoạt ngắt điện khẩn cấp (DEACTIVATE)...")
+
+            self.last_anomaly_state = True
+            return {"temp": 55.0, "hum": 45.0, "rad": 700.0, "power": 6.5, "is_anomaly": True}
+
+        # =================================================================
+        # 3. CHẾ ĐỘ GIẢ LẬP API (Gọi xuống Flask Server Localhost)
+        # =================================================================
+        if os.path.exists("trigger_sim.txt"):
+            url = f"http://localhost:5000/v1/forecast/{now_hour}"
+            try:
+                response = requests.get(url, timeout=3)
+                response.raise_for_status()
+                data = response.json()
+
+                current_weather = data.get("current", {})
+
+                temp = current_weather.get("outdoor_temp_C", 30.0)
+                hum = current_weather.get("humidity_pct", 70.0)
+                rad = current_weather.get("solar_irradiance_Wm2", 0.0)
+
+                print(f"[MOCK API - {now_hour} Giờ] Nhiệt độ: {temp}°C, Ẩm: {hum}%, Bức xạ PV: {rad} W/m²")
+
+            except Exception as e:
+                print(f"[LỖI MOCK API] Không thể kết nối Flask Server ({e}). Đang dùng số mặc định.")
+                temp, hum, rad = 30.0, 70.0, 0.0
+
+            is_anomaly = (temp > 45) or (power > 5.5)
+            self.last_anomaly_state = is_anomaly
+            return {"temp": temp, "hum": hum, "rad": max(0.0, rad), "power": power, "is_anomaly": is_anomaly}
+
+        # =================================================================
+        # 4. CHẾ ĐỘ BÌNH THƯỜNG: LẤY DỮ LIỆU THỰC TẾ (API Open-Meteo)
+        # =================================================================
+        """
         Lấy dữ liệu thời tiết thực tế của TP.HCM (Sài Gòn) từ API Open-Meteo.
         Không cần API Key. Có fallback (dự phòng) nếu mất mạng.
         """
         # Tọa độ trung tâm TP.HCM
-        # LAT = 10.8231
-        # LON = 106.6297
+        LAT = 10.8231
+        LON = 106.6297
         # Tọa độ ở neu nũ nết ở nĩ
-        LAT = 36.46
-        LON = 116.87
+        # LAT = 36.46
+        # LON = 116.87
 
         # Endpoint API lấy thời tiết ngay lúc này (current)
         url = f"https://api.open-meteo.com/v1/forecast?latitude={LAT}&longitude={LON}&current=temperature_2m,relative_humidity_2m,shortwave_radiation&timezone=Asia%2FBangkok"
@@ -573,7 +660,11 @@ class LazySchedulingAgent:
         }
 
     def get_plan_demand(self, plan, weekday, hour):
-        return sum(plan["allocation"][weekday][hour].get(src, 0) for src in ["A", "B", "C"])
+        alloc_h = plan["allocation"][weekday][hour]
+
+        # Cộng tất cả các nguồn trừ Grid
+        local_demand = sum(value for key, value in alloc_h.items() if key != "Grid")
+        return local_demand
 
     def step(self, dev_state):
         now = datetime.datetime.now() + datetime.timedelta(hours=7)
@@ -634,27 +725,6 @@ class LazySchedulingAgent:
             dev_state.interrupted_this_hour = [False] * dev_state.n
             dev_state.last_update_hour = h
 
-        if h != dev_state.last_update_hour:
-            if dev_state.last_update_hour != -1:
-                print(f"\n--- TỔNG KẾT NĂNG LƯỢNG KHUNG GIỜ {dev_state.last_update_hour} ---")
-                for d in range(dev_state.n):
-                    consumed = dev_state.current_energy[d] - dev_state.energy_start_of_hour[d]
-                    if consumed < 0: consumed = dev_state.current_energy[d]
-
-                    if consumed > 0.01:
-                        if not dev_state.interrupted_this_hour[d]:
-                            dev_state.completed_runs[d] += 1
-                            print(f" + {DEVICE_NAMES[d]}: Xài {consumed:.3f}kWh -> Đã hoàn thành {dev_state.completed_runs[d]} lần.")
-                        else:
-                            print(f" + {DEVICE_NAMES[d]}: BỊ HỦY KẾT QUẢ do sự cố cúp điện lúc đang chạy!")
-                    else:
-                        print(f" + {DEVICE_NAMES[d]}: Không chạy ({consumed:.3f}kWh)")
-
-            # Đánh dấu mốc năng lượng đầu giờ cho khung giờ mới tiếp theo
-            dev_state.energy_start_of_hour = dev_state.current_energy[:]
-            dev_state.interrupted_this_hour = [False] * dev_state.n # Xóa toàn bộ cờ để đón giờ mới
-            dev_state.last_update_hour = h
-
         if h == 0 and sum(dev_state.completed_runs) > 0:
             dev_state.reset_daily()
 
@@ -676,7 +746,7 @@ class LazySchedulingAgent:
             self.fsm.trigger("sensor_anomaly", is_anomaly=True)
             # Gửi DEACTIVATE lên Server để Web đỏ màn hình
             if self.fsm.state == FSMState.DEACTIVATE and old_fsm != FSMState.DEACTIVATE:
-                self.mgr.client.publish('v1/devices/me/attributes', json.json.dumps({"fsm_state": self.fsm.state}), qos=1)
+                self.mgr.client.publish('v1/devices/me/attributes', json.dumps({"fsm_state": self.fsm.state}), qos=1)
             # Nếu FSM nhảy sang DEACTIVATE, kiểm tra xem máy nào ĐANG CHẠY thì cắm cờ máy đó
             if self.fsm.state == FSMState.DEACTIVATE:
                 for d in range(dev_state.n):
@@ -735,48 +805,59 @@ class LazySchedulingAgent:
                 ranked_plans = self.sort_plans_by_user_prefs(self.pareto, user_toggles)
 
                 # 3. LỌC TIẾN TRÌNH: Tôn trọng các thiết bị đang chạy dở dang
-                # Lấy danh sách các máy đang ở trạng thái ON (1)
-                running_devices = [d for d in range(dev_state.n) if dev_state.last_state[d] == 1]
                 valid_plans = []
-
                 for p in ranked_plans:
-                    is_safe = True
-                    for d in running_devices:
+                    is_valid = True
+                    for d in range(dev_state.n):
+                        # Đếm tổng định mức ngày (Target)
                         target_runs = sum(p["schedule"][wd][d])
-                        # Nếu máy đang bật, chưa đủ Quota, mà kịch bản bắt TẮT (0) -> Loại bỏ kịch bản này!
-                        if p["schedule"][wd][d][h] == 0 and dev_state.completed_runs[d] < target_runs:
-                            is_safe = False
+
+                        # Đếm số giờ tương lai (Future)
+                        future_runs = sum(p["schedule"][wd][d][h:])
+
+                        # ĐIỀU KIỆN ĐỘC TÔN: KHỚP LƯỢNG QUOTA CHÍNH XÁC
+                        # Tổng thực tế đã chạy + Tương lai == Phải bằng đúng Quota
+                        if dev_state.completed_runs[d] + future_runs != target_runs:
+                            is_valid = False
                             break
-                    if is_safe:
+
+                    if is_valid:
                         valid_plans.append(p)
 
-                # Cứu cánh: Nếu kịch bản nào cũng bắt tắt (thường do rơi vào trạng thái Khẩn cấp)
+                # Cứu cánh cực đoan
                 if not valid_plans:
                     valid_plans = ranked_plans
-                    print("[CẢNH BÁO] Không có kịch bản giữ được tiến trình, buộc phải ngắt thiết bị!")
+                    print("[CẢNH BÁO KHẨN] Buộc phải phá vỡ định mức để bảo vệ hệ thống!")
 
                 best_plan = None
-                min_grid_impact = float('inf')
-                best_net_load = 0.0
-                duration_hr = 1.0 # CHÚ Ý: Chốt trừ Pin cho nguyên 1 tiếng (1.0) thay vì 10 giây!
+                duration_hr = 1.0
 
-                # Thẩm định Pin cho các kịch bản đã qua bộ lọc
                 for p in valid_plans:
-                    demand = self.get_plan_demand(p, wd, h)
-                    net_load = demand - solar_now
-                    grid_impact = self.battery.simulate_grid_impact(net_load, duration_hr)
-                    violation = max(0.0, grid_impact)
+                    # Trỏ chính xác vào Object phân bổ năng lượng của khung giờ h trong ngày wd
+                    expected_local_energy = self.get_plan_demand(p, wd, h)
 
-                    if violation == 0:
+                    # Tính năng lượng nội bộ THỰC TẾ có thể cung cấp
+                    available_battery = self.battery.get_available_discharge(duration_hr)
+                    real_local_energy = solar_now + available_battery
+
+                    # ĐIỀU KIỆN CHỐT HẠ: Thực tế >= Yêu cầu của Pareto
+                    if real_local_energy >= expected_local_energy:
                         best_plan = p
-                        best_net_load = net_load
-                        min_grid_impact = 0
+
+                        # Tính Net Load để trừ Pin vật lý (Tải tổng - Solar thực tế)
+                        demand = self.get_plan_demand(p, wd, h)
+                        best_net_load = demand - solar_now
                         break
 
-                    if violation < min_grid_impact:
-                        min_grid_impact = violation
-                        best_plan = p
-                        best_net_load = net_load
+                # Cứu cánh: Thời tiết thực tế quá xấu so với Pareto
+                if best_plan is None:
+                    best_plan = valid_plans[0]
+                    best_net_load = self.get_plan_demand(best_plan, wd, h) - solar_now
+                    print(f"[CẢNH BÁO] Thực tế thiếu hụt Solar so với Pareto. Buộc chạy Plan Top 1 và bù bằng điện lưới!")
+
+                # Tính Tải thực (chỉ để truyền số liệu lưu log và trừ Pin)
+                best_net_load = self.get_plan_demand(best_plan, wd, h) - solar_now
+                grid_impact = self.battery.simulate_grid_impact(best_net_load, duration_hr)
 
                 if best_plan:
                     # Trừ Pin thật và cất kịch bản vào Két sắt
@@ -787,7 +868,7 @@ class LazySchedulingAgent:
                     lsa_time = (time.time() - start_lsa) * 1000
                     print(f"-> [LATENCY] Thuật toán LSA lọc 100 kịch bản: {lsa_time:.1f} ms")
                     # ======
-                    print(f"-> ĐÃ CHỐT Plan {best_plan['id']} (User: {user_toggles}) | Grid: {min_grid_impact*1000:.1f} Wh | Pin: {self.battery.get_soc_percent():.1f}%")
+                    print(f"-> ĐÃ CHỐT Plan {best_plan['id']} (User: {user_toggles}) | Grid: {grid_impact*1000:.1f} Wh | Pin: {self.battery.get_soc_percent():.1f}%")
                     try:
                         display_schedule = {}
                         # Duyệt qua các thiết bị để lấy mảng 24 giờ của ngày hôm nay (wd)
